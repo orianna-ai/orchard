@@ -1,13 +1,17 @@
 package sshexec_test
 
 import (
+	"context"
+	"crypto/ed25519"
 	"net"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/cirruslabs/orchard/internal/controller/sshexec"
+	"github.com/cirruslabs/orchard/internal/execstream"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/ssh"
 )
 
 func TestContextCancellationViaNetConnClose(t *testing.T) {
@@ -78,4 +82,78 @@ func TestCommandWithOptionsRejectsNULWorkdir(t *testing.T) {
 		Workdir: "bad\x00dir",
 	})
 	require.ErrorContains(t, err, "working directory contains NUL byte")
+}
+
+func TestRunCancelledWhileCommandWritesOutput(t *testing.T) {
+	for range 20 {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		clientConn, err := net.Dial("tcp", listener.Addr().String())
+		require.NoError(t, err)
+		serverConn, err := listener.Accept()
+		require.NoError(t, err)
+		require.NoError(t, listener.Close())
+		write := make(chan struct{})
+		written := make(chan struct{})
+
+		go serveOutput(t, serverConn, write, written)
+
+		exec, err := sshexec.New(clientConn, "doesn't", "matter", sshexec.Options{})
+		require.NoError(t, err)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		frames := make(chan *execstream.Frame, 128)
+		ran := make(chan error, 1)
+
+		go func() {
+			ran <- exec.Run(ctx, "command", frames)
+		}()
+
+		require.Equal(t, []byte("first"), (<-frames).Data)
+		cancel()
+		require.ErrorIs(t, <-ran, context.Canceled)
+		close(frames)
+
+		close(write)
+		<-written
+		_ = exec.Close()
+	}
+}
+
+func serveOutput(t *testing.T, conn net.Conn, write <-chan struct{}, written chan<- struct{}) {
+	defer close(written)
+
+	_, privateKey, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+	signer, err := ssh.NewSignerFromKey(privateKey)
+	require.NoError(t, err)
+	config := &ssh.ServerConfig{NoClientAuth: true}
+	config.AddHostKey(signer)
+
+	_, channels, requests, err := ssh.NewServerConn(conn, config)
+	if err != nil {
+		return
+	}
+	go ssh.DiscardRequests(requests)
+
+	newChannel, ok := <-channels
+	if !ok {
+		return
+	}
+	channel, channelRequests, err := newChannel.Accept()
+	require.NoError(t, err)
+
+	for request := range channelRequests {
+		_ = request.Reply(request.Type == "exec", nil)
+
+		if request.Type == "exec" {
+			break
+		}
+	}
+	go ssh.DiscardRequests(channelRequests)
+
+	_, _ = channel.Write([]byte("first"))
+	<-write
+	_, _ = channel.Write([]byte("second"))
+	time.Sleep(10 * time.Millisecond)
 }
