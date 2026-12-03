@@ -280,6 +280,10 @@ func (exec *Exec) Run(
 	case sshWaitErr = <-sshWaitErrCh:
 		// Proceed
 	case <-ctx.Done():
+		// Stop the readers before returning, since the caller closes outgoingFrames when we return
+		_ = exec.sshSession.Close()
+		_ = ioGroup.Wait()
+
 		return ctx.Err()
 	}
 
